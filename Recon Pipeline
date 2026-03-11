@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# recon-pipeline-v10.sh
+# Ultimate 2026 Bug Bounty Recon Framework
+# Usage: ./recon-pipeline-v10.sh example.com
+
+set -euo pipefail
+
+############################################
+# INPUT + CONFIG
+############################################
+
+DOMAIN="${1:-}"
+if [ -z "$DOMAIN" ]; then
+  echo "Usage: $0 <domain>"
+  exit 1
+fi
+
+BASE="recon/$DOMAIN"
+SUBS="$BASE/subs"
+DNS="$BASE/dns"
+PERM="$BASE/permutations"
+BRUTE="$BASE/bruteforce"
+HTTP="$BASE/http"
+URLS="$BASE/urls"
+JS="$BASE/js"
+FUZZ="$BASE/fuzz"
+SCAN="$BASE/scans"
+INTEL="$BASE/intel"
+CLOUD="$BASE/cloud"
+LOGS="$BASE/logs"
+
+mkdir -p "$SUBS" "$DNS" "$PERM" "$BRUTE" "$HTTP" "$URLS" "$JS" "$FUZZ" "$SCAN" "$INTEL" "$CLOUD" "$LOGS"
+
+RESOLVERS_RAW="$BASE/resolvers_raw.txt"
+RESOLVERS="$BASE/resolvers_valid.txt"
+RESOLVERS_FAST="$BASE/resolvers_fast.txt"
+
+WORDLIST_SMALL="$HOME/wordlists/subdomains-top1million-110000.txt"
+WORDLIST_MEDIUM="$HOME/wordlists/commonspeak2.txt"
+WORDLIST_LARGE="$HOME/wordlists/dns-large.txt"
+
+############################################
+# UTILS
+############################################
+
+log() {
+  echo "[$(date +'%H:%M:%S')] $1" | tee -a "$LOGS/pipeline.log"
+}
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || { echo "❌ Missing: $1"; exit 1; }
+}
+
+############################################
+# DEPENDENCIES
+############################################
+
+check_dependencies() {
+  log "Checking dependencies"
+  TOOLS=(subfinder assetfinder findomain amass dnsvalidator puredns shuffledns alterx dnsgen httpx katana gau waybackurls naabu nuclei subzy asnmap xnLinkFinder)
+  for t in "${TOOLS[@]}"; do
+    require "$t"
+  done
+}
+
+############################################
+# RESOLVERS (avec fallback)
+############################################
+
+prepare_resolvers() {
+  log "Downloading & validating resolvers"
+  curl -s https://raw.githubusercontent.com/trickest/resolvers/main/resolvers.txt -o "$RESOLVERS_RAW"
+  
+  dnsvalidator -tL "$RESOLVERS_RAW" -threads 400 -o "$RESOLVERS" 2>/dev/null || {
+    cp "$RESOLVERS_RAW" "$RESOLVERS"
+    log "⚠️ dnsvalidator failed → using raw resolvers"
+  }
+  
+  shuf "$RESOLVERS" | head -n 1000 > "$RESOLVERS_FAST"
+  
+  # Sécurité : si fichier vide → fallback public
+  if [[ ! -s "$RESOLVERS" ]]; then
+    echo -e "8.8.8.8\n1.1.1.1\n9.9.9.9" > "$RESOLVERS"
+    log "⚠️ Using public fallback resolvers"
+  fi
+}
+
+############################################
+# PASSIVE + CLEAN
+############################################
+
+passive_enum() {
+  log "Passive + recursive enumeration"
+  subfinder -d "$DOMAIN" -all -recursive -silent > "$SUBS/subfinder.txt" &
+  assetfinder --subs-only "$DOMAIN" > "$SUBS/assetfinder.txt" &
+  findomain -t "$DOMAIN" -q > "$SUBS/findomain.txt" &
+  amass enum -passive -d "$DOMAIN" > "$SUBS/amass.txt" &
+
+  wait
+  cat "$SUBS"/*.txt | sort -u > "$SUBS/passive_all.txt"
+}
+
+clean_subdomains() {
+  log "Cleaning subdomains"
+  grep -E "\.${DOMAIN}$|^${DOMAIN}$" "$SUBS/passive_all.txt" | sort -u > "$SUBS/clean.txt"
+}
+
+############################################
+# DYNAMIC WORDLIST (amélioré)
+############################################
+
+generate_dynamic_wordlist() {
+  log "Generating dynamic wordlist"
+  cut -d. -f1 "$SUBS/clean.txt" | sort -u | grep -vE "^$|${DOMAIN}" > "$TMP/dynamic_words.txt" 2>/dev/null || true
+  cat "$TMP/dynamic_words.txt" "$WORDLIST_SMALL" | sort -u > "$TMP/dynamic_wordlist.txt"
+}
+
+############################################
+# RESOLUTION + PERMUTATIONS (puredns partout)
+############################################
+
+resolve_stage() {
+  log "Initial resolution + wildcard filter"
+  puredns resolve "$SUBS/clean.txt" -r "$RESOLVERS" --wildcard-tests 50 --write "$DNS/resolved.txt"
+}
+
+permutation_stage() {
+  log "Permutations (alterx + dnsgen)"
+  alterx -l "$DNS/resolved.txt" > "$PERM/alterx.txt"
+  dnsgen "$DNS/resolved.txt" > "$PERM/dnsgen.txt"
+  cat "$PERM"/*.txt | sort -u > "$PERM/all.txt"
+  
+  log "Resolving permutations + wildcard filter"
+  puredns resolve "$PERM/all.txt" -r "$RESOLVERS" --wildcard-tests 50 --write "$PERM/resolved.txt"
+}
+
+############################################
+# BRUTEFORCE (shuffledns vitesse + auto-wildcard)
+############################################
+
+bruteforce_stage() {
+  log "High-speed bruteforce (shuffledns)"
+  shuffledns -d "$DOMAIN" -w "$TMP/dynamic_wordlist.txt" -r "$RESOLVERS" -o "$BRUTE/small.txt" -rate 8000 &
+  shuffledns -d "$DOMAIN" -w "$WORDLIST_MEDIUM" -r "$RESOLVERS" -o "$BRUTE/medium.txt" -rate 8000 &
+  shuffledns -d "$DOMAIN" -w "$WORDLIST_LARGE" -r "$RESOLVERS" -o "$BRUTE/large.txt" -rate 8000 &
+  wait
+}
+
+############################################
+# POST BRUTEFORCE + FINAL FILTER
+############################################
+
+post_bruteforce_dnsgen() {
+  log "Post-bruteforce dnsgen + wildcard filter"
+  cat "$DNS/resolved.txt" "$PERM/resolved.txt" "$BRUTE"/*.txt | sort -u > "$TMP/base.txt"
+  dnsgen "$TMP/base.txt" > "$PERM/post_dnsgen.txt"
+  puredns resolve "$PERM/post_dnsgen.txt" -r "$RESOLVERS" --wildcard-tests 50 --write "$PERM/post_resolved.txt"
+}
+
+merge_dns() {
+  log "Final merge + ultimate wildcard filter"
+  cat "$DNS/resolved.txt" "$PERM/resolved.txt" "$PERM/post_resolved.txt" "$BRUTE"/*.txt | sort -u > "$DNS/all_raw.txt"
+  puredns resolve "$DNS/all_raw.txt" -r "$RESOLVERS" --wildcard-tests 50 --write "$DNS/all.txt"
+}
+
+############################################
+# HTTP + CRAWL + JS + CLOUD
+############################################
+
+http_probe() {
+  log "HTTP probing"
+  httpx -l "$DNS/all.txt" -silent -title -status-code -tech-detect -cdn -ip -web-server -follow-redirects -threads 200 -o "$HTTP/live_hosts.txt"
+}
+
+crawl_stage() {
+  log "Crawling + JS"
+  katana -list "$HTTP/live_hosts.txt" -d 5 -jc -js-crawl -silent -o "$URLS/katana.txt"
+}
+
+archive_urls() {
+  log "Historical URLs"
+  gau "$DOMAIN" > "$URLS/gau.txt"
+  waybackurls "$DOMAIN" > "$URLS/wayback.txt" 2>/dev/null || true
+  cat "$URLS"/*.txt | sort -u > "$URLS/all_urls.txt"
+}
+
+js_mining() {
+  log "JS mining + endpoints"
+  grep -E "\.js(\?|$)" "$URLS/all_urls.txt" | sort -u > "$JS/js_files.txt"
+  xnLinkFinder -i "$JS/js_files.txt" -o "$JS/js_endpoints.txt" -silent 2>/dev/null || true
+}
+
+intel_stage() {
+  log "ASN + Cloud discovery"
+  asnmap -d "$DOMAIN" > "$INTEL/asn.txt" || true
+  cloud_enum -k "$DOMAIN" -o "$CLOUD/cloud.txt" 2>/dev/null || log "cloud_enum skipped (install if needed)"
+}
+
+############################################
+# SCANS + TAKEOVER + SUMMARY
+############################################
+
+port_scan() {
+  log "Port scanning"
+  naabu -l "$HTTP/live_hosts.txt" -top-ports 1000 -rate 3000 -silent -o "$SCAN/ports.txt"
+}
+
+subdomain_takeover() {
+  log "Subdomain takeover check"
+  awk '{print $1}' "$HTTP/live_hosts.txt" | sed 's|https\?://||g' | tr -d '[:space:]' > "$DNS/live_domains.txt"
+  subzy -targets "$DNS/live_domains.txt" -o "$SCAN/takeovers.txt" || true
+}
+
+vuln_scan() {
+  log "Nuclei scan"
+  nuclei -l "$HTTP/live_hosts.txt" -severity low,medium,high,critical -o "$SCAN/nuclei.txt"
+}
+
+fuzz_stage() {
+  log "Fuzz params prep"
+  grep "=" "$URLS/all_urls.txt" | sort -u > "$FUZZ/params.txt"
+}
+
+summary() {
+  log "=== FINAL SUMMARY ==="
+  {
+    echo "Target              : $DOMAIN"
+    echo "Subdomains final    : $(wc -l < "$DNS/all.txt")"
+    echo "Live hosts          : $(wc -l < "$HTTP/live_hosts.txt")"
+    echo "URLs                : $(wc -l < "$URLS/all_urls.txt")"
+    echo "JS files            : $(wc -l < "$JS/js_files.txt")"
+    echo "JS endpoints        : $(wc -l < "$JS/js_endpoints.txt" 2>/dev/null || echo 0)"
+    echo "Takeovers           : $(wc -l < "$SCAN/takeovers.txt" 2>/dev/null || echo 0)"
+    echo "Finished            : $(date)"
+  } | tee -a "$LOGS/summary.txt"
+}
+
+############################################
+# MAIN
+############################################
+
+main() {
+  log "🚀 Recon Pipeline v10.0 — Ultimate 2026 Edition"
+  
+  check_dependencies
+  prepare_resolvers
+  passive_enum
+  clean_subdomains
+  generate_dynamic_wordlist
+  resolve_stage
+  permutation_stage
+  bruteforce_stage
+  post_bruteforce_dnsgen
+  merge_dns
+  http_probe
+  crawl_stage
+  archive_urls
+  js_mining
+  intel_stage
+  port_scan
+  subdomain_takeover
+  vuln_scan
+  fuzz_stage
+  summary
+  
+  log "✅ Pipeline v10 terminé avec succès !"
+}
+
+main
